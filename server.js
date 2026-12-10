@@ -207,4 +207,122 @@ app.post("/api/pro/check-device", (req, res) => {
   if (record && record.key) {
     return res.json({
       ok: true,
-      active: true
+      active: true,
+      key: record.key,
+      message: "Pro license active",
+    });
+  }
+
+  return res.json({
+    ok: true,
+    active: false,
+    key: null,
+    message: "Payment pending",
+  });
+});
+
+app.post("/api/pro/activate-key", (req, res) => {
+  const key = String(req.body?.key || "").trim().toUpperCase();
+  const deviceId = String(req.body?.deviceId || "").trim();
+
+  if (!key || !deviceId) {
+    return res.status(400).json({ ok: false, active: false, message: "Key and Device ID required" });
+  }
+
+  const db = loadDb();
+  const record = db.byKey[key];
+
+  if (!record) {
+    return res.status(404).json({ ok: false, active: false, message: "Invalid Pro key" });
+  }
+
+  if (record.deviceId !== deviceId) {
+    return res.status(403).json({
+      ok: false,
+      active: false,
+      message: "Yeh key kisi aur device ke liye hai",
+    });
+  }
+
+  return res.json({
+    ok: true,
+    active: true,
+    key: record.key,
+    message: "Pro activated",
+  });
+});
+
+app.post("/api/day-lock/save", (req, res) => {
+  const {
+    deviceId,
+    date,
+    maxDailyRisk = 0,
+    isDailyRiskLocked = false,
+    isDayLocked = false,
+  } = req.body || {};
+
+  const cleanDeviceId = String(deviceId || "").trim();
+  const cleanDate = String(date || "").trim();
+
+  if (!cleanDeviceId || !cleanDate) {
+    return res.status(400).json({ ok: false, message: "deviceId and date are required" });
+  }
+
+  const locks = loadDayLocks();
+  const key = `${cleanDeviceId}_${cleanDate}`;
+
+  const existing = locks[key] || {
+    deviceId: cleanDeviceId,
+    date: cleanDate,
+    maxDailyRisk: 0,
+    isDailyRiskLocked: false,
+    isDayLocked: false,
+  };
+
+  locks[key] = {
+    deviceId: cleanDeviceId,
+    date: cleanDate,
+    maxDailyRisk: Math.max(Number(existing.maxDailyRisk) || 0, Number(maxDailyRisk) || 0),
+    isDailyRiskLocked: Boolean(existing.isDailyRiskLocked || isDailyRiskLocked),
+    isDayLocked: Boolean(existing.isDayLocked || isDayLocked),
+    updatedAt: new Date().toISOString(),
+  };
+
+  saveDayLocks(locks);
+  return res.json({ ok: true, lockState: locks[key] });
+});
+
+app.get("/api/day-lock/status", (req, res) => {
+  const deviceId = String(req.query.deviceId || "").trim();
+  const date = String(req.query.date || "").trim();
+
+  if (!deviceId || !date) {
+    return res.status(400).json({ ok: false, message: "deviceId and date are required" });
+  }
+
+  const locks = loadDayLocks();
+  const key = `${deviceId}_${date}`;
+  const state = locks[key];
+
+  if (!state) {
+    return res.json({
+      ok: true,
+      found: false,
+      maxDailyRisk: 0,
+      isDailyRiskLocked: false,
+      isDayLocked: false,
+    });
+  }
+
+  return res.json({
+    ok: true,
+    found: true,
+    maxDailyRisk: Number(state.maxDailyRisk) || 0,
+    isDailyRiskLocked: Boolean(state.isDailyRiskLocked),
+    isDayLocked: Boolean(state.isDayLocked),
+  });
+});
+
+app.listen(PORT, () => {
+  console.log(`Server running on port ${PORT}`);
+});
