@@ -14,6 +14,7 @@ const WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET || "";
 const KEY_SALT = process.env.PRO_KEY_SALT || "tradelock_default_salt_2026";
 const PRO_PRICE_PAISE = Number(process.env.PRO_PRICE_PAISE || 9900);
 const DB_PATH = path.join(__dirname, "licenses.json");
+const DAY_LOCKS_PATH = path.join(__dirname, "day_locks.json");
 
 app.use(cors());
 
@@ -36,6 +37,28 @@ function loadDb() {
 
 function saveDb(data) {
   fs.writeFileSync(DB_PATH, JSON.stringify(data, null, 2));
+}
+
+function loadDayLocks() {
+  try {
+    if (!fs.existsSync(DAY_LOCKS_PATH)) {
+      fs.writeFileSync(DAY_LOCKS_PATH, JSON.stringify({}, null, 2));
+      return {};
+    }
+    const raw = fs.readFileSync(DAY_LOCKS_PATH, "utf8");
+    return JSON.parse(raw || "{}");
+  } catch (err) {
+    console.error("Error reading day_locks.json:", err);
+    return {};
+  }
+}
+
+function saveDayLocks(data) {
+  try {
+    fs.writeFileSync(DAY_LOCKS_PATH, JSON.stringify(data, null, 2));
+  } catch (err) {
+    console.error("Error writing day_locks.json:", err);
+  }
 }
 
 function generateProKey(deviceId, paymentId) {
@@ -184,51 +207,4 @@ app.post("/api/pro/check-device", (req, res) => {
   if (record && record.key) {
     return res.json({
       ok: true,
-      active: true,
-      key: record.key,
-      message: "Pro license active",
-    });
-  }
-
-  return res.json({
-    ok: true,
-    active: false,
-    key: null,
-    message: "Payment pending",
-  });
-});
-
-app.post("/api/pro/activate-key", (req, res) => {
-  const key = String(req.body?.key || "").trim().toUpperCase();
-  const deviceId = String(req.body?.deviceId || "").trim();
-
-  if (!key || !deviceId) {
-    return res.status(400).json({ ok: false, active: false, message: "Key and Device ID required" });
-  }
-
-  const db = loadDb();
-  const record = db.byKey[key];
-
-  if (!record) {
-    return res.status(404).json({ ok: false, active: false, message: "Invalid Pro key" });
-  }
-
-  if (record.deviceId !== deviceId) {
-    return res.status(403).json({
-      ok: false,
-      active: false,
-      message: "Yeh key kisi aur device ke liye hai",
-    });
-  }
-
-  return res.json({
-    ok: true,
-    active: true,
-    key: record.key,
-    message: "Pro activated",
-  });
-});
-
-app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
-});
+      active: true
