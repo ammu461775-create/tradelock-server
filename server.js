@@ -259,6 +259,13 @@ app.post("/api/day-lock/save", (req, res) => {
     maxDailyRisk = 0,
     isDailyRiskLocked = false,
     isDayLocked = false,
+    sessionLoss = 0,
+    sessionProfit = 0,
+    consecutiveLosses = 0,
+    tradeCount = 0,
+    maxTradesPerSession = 0,
+    cooldownMinutes = 15,
+    cooldownEndMillis = 0,
   } = req.body || {};
 
   const cleanDeviceId = String(deviceId || "").trim();
@@ -277,14 +284,32 @@ app.post("/api/day-lock/save", (req, res) => {
     maxDailyRisk: 0,
     isDailyRiskLocked: false,
     isDayLocked: false,
+    sessionLoss: 0,
+    sessionProfit: 0,
+    consecutiveLosses: 0,
+    tradeCount: 0,
+    maxTradesPerSession: 0,
+    cooldownMinutes: 15,
+    cooldownEndMillis: 0,
   };
+
+  const nextRisk = Math.max(Number(existing.maxDailyRisk) || 0, Number(maxDailyRisk) || 0);
+  const nextRiskLocked = Boolean(existing.isDailyRiskLocked || isDailyRiskLocked);
+  const nextDayLocked = Boolean(existing.isDayLocked || isDayLocked);
 
   locks[key] = {
     deviceId: cleanDeviceId,
     date: cleanDate,
-    maxDailyRisk: Math.max(Number(existing.maxDailyRisk) || 0, Number(maxDailyRisk) || 0),
-    isDailyRiskLocked: Boolean(existing.isDailyRiskLocked || isDailyRiskLocked),
-    isDayLocked: Boolean(existing.isDayLocked || isDayLocked),
+    maxDailyRisk: nextRisk,
+    isDailyRiskLocked: nextRiskLocked,
+    isDayLocked: nextDayLocked,
+    sessionLoss: Math.max(0, Number(sessionLoss) || 0),
+    sessionProfit: Math.max(0, Number(sessionProfit) || 0),
+    consecutiveLosses: Math.max(0, Number(consecutiveLosses) || 0),
+    tradeCount: Math.max(0, Number(tradeCount) || 0),
+    maxTradesPerSession: Math.max(0, Number(maxTradesPerSession) || 0),
+    cooldownMinutes: Number(cooldownMinutes) || Number(existing.cooldownMinutes) || 15,
+    cooldownEndMillis: Math.max(0, Number(cooldownEndMillis) || 0),
     updatedAt: new Date().toISOString(),
   };
 
@@ -311,6 +336,13 @@ app.get("/api/day-lock/status", (req, res) => {
       maxDailyRisk: 0,
       isDailyRiskLocked: false,
       isDayLocked: false,
+      sessionLoss: 0,
+      sessionProfit: 0,
+      consecutiveLosses: 0,
+      tradeCount: 0,
+      maxTradesPerSession: 0,
+      cooldownMinutes: 15,
+      cooldownEndMillis: 0,
     });
   }
 
@@ -320,6 +352,13 @@ app.get("/api/day-lock/status", (req, res) => {
     maxDailyRisk: Number(state.maxDailyRisk) || 0,
     isDailyRiskLocked: Boolean(state.isDailyRiskLocked),
     isDayLocked: Boolean(state.isDayLocked),
+    sessionLoss: Number(state.sessionLoss) || 0,
+    sessionProfit: Number(state.sessionProfit) || 0,
+    consecutiveLosses: Number(state.consecutiveLosses) || 0,
+    tradeCount: Number(state.tradeCount) || 0,
+    maxTradesPerSession: Number(state.maxTradesPerSession) || 0,
+    cooldownMinutes: Number(state.cooldownMinutes) || 15,
+    cooldownEndMillis: Number(state.cooldownEndMillis) || 0,
   });
 });
 
