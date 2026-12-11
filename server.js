@@ -11,7 +11,9 @@ const RAZORPAY_KEY_ID = process.env.RAZORPAY_KEY_ID || "";
 const RAZORPAY_KEY_SECRET = process.env.RAZORPAY_KEY_SECRET || "";
 const WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET || "";
 const KEY_SALT = process.env.PRO_KEY_SALT || "tradelock_default_salt_2026";
-const PRO_PRICE_PAISE = Number(process.env.PRO_PRICE_PAISE || 9900);
+const PRO_PRICE_PAISE = Number(process.env.PRO_PRICE_PAISE || 29900);
+const PRO_VALIDITY_DAYS = Number(process.env.PRO_VALIDITY_DAYS || 30);
+const PRO_VALIDITY_MS = PRO_VALIDITY_DAYS * 24 * 60 * 60 * 1000;
 const MONGODB_URI = process.env.MONGODB_URI || "";
 
 app.use(cors());
@@ -52,6 +54,7 @@ async function getDb() {
       await db.collection("day_locks").createIndex({ lockKey: 1 }, { unique: true });
       await db.collection("licenses_by_device").createIndex({ deviceId: 1 }, { unique: true });
       await db.collection("licenses_by_key").createIndex({ key: 1 }, { unique: true });
+      await db.collection("licenses_by_mobile").createIndex({ mobile: 1 }, { unique: true });
       await db.collection("processed_events").createIndex({ eventId: 1 }, { unique: true });
 
       mongoClient = client;
@@ -74,10 +77,10 @@ function normalizeMobile(mobile) {
   return String(mobile || "").replace(/\D/g, "").trim();
 }
 
-function generateProKey(deviceId, paymentId) {
+function generateProKey(seedId, paymentId) {
   const hash = crypto
     .createHmac("sha256", KEY_SALT)
-    .update(`${deviceId}:${paymentId}`)
+    .update(`${seedId}:${paymentId}`)
     .digest("hex")
     .substring(0, 12)
     .toUpperCase();
@@ -94,6 +97,23 @@ function verifyRazorpaySignature(rawBodyBuffer, signatureHeader, secret) {
   const expBuf = Buffer.from(expected, "utf8");
   if (sigBuf.length !== expBuf.length) return false;
   return crypto.timingSafeEqual(sigBuf, expBuf);
+}
+
+function computeValidityWindow(existingRecord, nowMs = Date.now()) {
+  const existingExpires = Number(existingRecord?.expiresAtMillis || 0);
+  const existingPurchased = Number(existingRecord?.purchasedAtMillis || 0);
+
+  if (existingExpires > nowMs && existingPurchased > 0) {
+    return {
+      purchasedAtMillis: existingPurchased,
+      expiresAtMillis: existingExpires,
+    };
+  }
+
+  return {
+    purchasedAtMillis: nowMs,
+    expiresAtMillis: nowMs + PRO_VALIDITY_MS,
+  };
 }
 
 app.get("/health", async (_req, res) => {
@@ -282,6 +302,7 @@ app.post("/api/change-password", async (req, res) => {
 app.get("/pay", async (req, res) => {
   try {
     const deviceId = String(req.query.deviceId || "").trim();
+    const mobile = normalizeMobile(req.query.mobile || req.query.contact || "");
     if (!deviceId) {
       return res.status(400).send("Device ID missing");
     }
@@ -290,21 +311,30 @@ app.get("/pay", async (req, res) => {
     }
 
     const auth = Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString("base64");
+    const payload = {
+      amount: PRO_PRICE_PAISE,
+      currency: "INR",
+      description: "TradeLock Pro Activation (1 Month)",
+      notes: {
+        deviceId,
+        mobile,
+      },
+      reminder_enable: false,
+    };
+
+    if (mobile.length >= 10) {
+      payload.customer = {
+        contact: `+91${mobile.slice(-10)}`,
+      };
+    }
+
     const response = await fetch("https://api.razorpay.com/v1/payment_links", {
       method: "POST",
       headers: {
         Authorization: `Basic ${auth}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({
-        amount: PRO_PRICE_PAISE,
-        currency: "INR",
-        description: "TradeLock Pro Activation",
-        notes: {
-          deviceId: deviceId,
-        },
-        reminder_enable: false,
-      }),
+      body: JSON.stringify(payload),
     });
 
     const data = await response.json();
@@ -334,6 +364,7 @@ app.post("/webhook/razorpay", async (req, res) => {
     const eventsCol = db.collection("processed_events");
     const byDeviceCol = db.collection("licenses_by_device");
     const byKeyCol = db.collection("licenses_by_key");
+    const byMobileCol = db.collection("licenses_by_mobile");
 
     if (eventId) {
       const alreadyProcessed = await eventsCol.findOne({ eventId });
@@ -359,6 +390,13 @@ app.post("/webhook/razorpay", async (req, res) => {
         ""
     ).trim();
 
+    const mobile = normalizeMobile(
+      notes.mobile ||
+        paymentEntity.contact ||
+        paymentLinkEntity?.customer?.contact ||
+        ""
+    );
+
     const paymentId = String(
       paymentEntity.id || paymentLinkEntity.id || orderEntity.id || ""
     ).trim();
@@ -367,22 +405,36 @@ app.post("/webhook/razorpay", async (req, res) => {
       (eventName === "payment_link.paid" ||
         eventName === "order.paid" ||
         eventName === "payment.captured") &&
-      deviceId &&
-      paymentId
+      paymentId &&
+      (deviceId || mobile)
     ) {
-      const existingDeviceRec = await byDeviceCol.findOne({ deviceId });
-      const licenseKey = existingDeviceRec?.key || generateProKey(deviceId, paymentId);
+      const existingDeviceRec = deviceId ? await byDeviceCol.findOne({ deviceId }) : null;
+      const existingMobileRec = mobile ? await byMobileCol.findOne({ mobile }) : null;
+      const existingRec = existingDeviceRec || existingMobileRec;
+
+      const seedId = deviceId || mobile;
+      const licenseKey = existingRec?.key || generateProKey(seedId, paymentId);
+      const nowMs = Date.now();
+      const { purchasedAtMillis, expiresAtMillis } = computeValidityWindow(existingRec, nowMs);
 
       const record = {
         ok: true,
         key: licenseKey,
-        deviceId,
+        deviceId: deviceId || existingRec?.deviceId || "",
+        mobile: mobile || existingRec?.mobile || "",
         paymentId,
         eventName,
-        updatedAt: new Date().toISOString(),
+        purchasedAtMillis,
+        expiresAtMillis,
+        updatedAt: new Date(nowMs).toISOString(),
       };
 
-      await byDeviceCol.updateOne({ deviceId }, { $set: record }, { upsert: true });
+      if (record.deviceId) {
+        await byDeviceCol.updateOne({ deviceId: record.deviceId }, { $set: record }, { upsert: true });
+      }
+      if (record.mobile) {
+        await byMobileCol.updateOne({ mobile: record.mobile }, { $set: record }, { upsert: true });
+      }
       await byKeyCol.updateOne({ key: licenseKey }, { $set: record }, { upsert: true });
 
       if (eventId) {
@@ -401,23 +453,52 @@ app.post("/webhook/razorpay", async (req, res) => {
   }
 });
 
-// --- PRO: CHECK DEVICE ---
+// --- PRO: CHECK DEVICE / SUBSCRIPTION ---
 app.post("/api/pro/check-device", async (req, res) => {
   try {
     const deviceId = String(req.body?.deviceId || "").trim();
-    if (!deviceId) {
-      return res.status(400).json({ ok: false, active: false, message: "Device ID required" });
+    const mobile = normalizeMobile(req.body?.mobile || "");
+
+    if (!deviceId && !mobile) {
+      return res.status(400).json({ ok: false, active: false, message: "Device ID or mobile required" });
     }
 
     const db = await getDb();
-    const record = await db.collection("licenses_by_device").findOne({ deviceId });
+    let record = null;
+    if (deviceId) {
+      record = await db.collection("licenses_by_device").findOne({ deviceId });
+    }
+    if (!record && mobile) {
+      record = await db.collection("licenses_by_mobile").findOne({ mobile });
+    }
 
     if (record && record.key) {
+      const nowMs = Date.now();
+      const expiresAtMillis = Number(record.expiresAtMillis || 0);
+      const purchasedAtMillis = Number(record.purchasedAtMillis || nowMs);
+      const isValidNow = expiresAtMillis <= 0 || expiresAtMillis > nowMs;
+
+      if (isValidNow) {
+        return res.json({
+          ok: true,
+          active: true,
+          key: record.key,
+          mobile: record.mobile || mobile,
+          purchasedAtMillis,
+          expiresAtMillis,
+          message: "Pro license active",
+        });
+      }
+
       return res.json({
         ok: true,
-        active: true,
+        active: false,
+        expired: true,
         key: record.key,
-        message: "Pro license active",
+        mobile: record.mobile || mobile,
+        purchasedAtMillis,
+        expiresAtMillis,
+        message: "Pro subscription expired",
       });
     }
 
@@ -433,35 +514,144 @@ app.post("/api/pro/check-device", async (req, res) => {
   }
 });
 
+// --- PRO: RECOVER KEY BY MOBILE ---
+app.post("/api/pro/recover-key", async (req, res) => {
+  try {
+    const mobile = normalizeMobile(req.body?.mobile || "");
+    const deviceId = String(req.body?.deviceId || "").trim();
+
+    if (mobile.length < 10) {
+      return res.status(400).json({ ok: false, active: false, message: "Valid mobile number required" });
+    }
+
+    const db = await getDb();
+    const byMobileCol = db.collection("licenses_by_mobile");
+    const byDeviceCol = db.collection("licenses_by_device");
+    const byKeyCol = db.collection("licenses_by_key");
+
+    const record = await byMobileCol.findOne({ mobile });
+    if (!record || !record.key) {
+      return res.status(404).json({
+        ok: false,
+        active: false,
+        message: "No Pro license found for this mobile number",
+      });
+    }
+
+    if (record.deviceId && deviceId && record.deviceId !== deviceId) {
+      return res.status(403).json({
+        ok: false,
+        active: false,
+        message: "This Pro key is already bound to another device",
+      });
+    }
+
+    const nowMs = Date.now();
+    const purchasedAtMillis = Number(record.purchasedAtMillis || nowMs);
+    const expiresAtMillis = Number(record.expiresAtMillis || (purchasedAtMillis + PRO_VALIDITY_MS));
+
+    const updatedRecord = {
+      ...record,
+      mobile,
+      deviceId: deviceId || record.deviceId || "",
+      purchasedAtMillis,
+      expiresAtMillis,
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+
+    if (updatedRecord.deviceId) {
+      await byDeviceCol.updateOne({ deviceId: updatedRecord.deviceId }, { $set: updatedRecord }, { upsert: true });
+    }
+    await byMobileCol.updateOne({ mobile }, { $set: updatedRecord }, { upsert: true });
+    await byKeyCol.updateOne({ key: updatedRecord.key }, { $set: updatedRecord }, { upsert: true });
+
+    const isValidNow = expiresAtMillis > nowMs;
+    return res.json({
+      ok: true,
+      active: isValidNow,
+      expired: !isValidNow,
+      key: updatedRecord.key,
+      mobile,
+      purchasedAtMillis,
+      expiresAtMillis,
+      message: isValidNow ? "Pro key recovered and activated" : "Pro key recovered (30-day validity expired)",
+    });
+  } catch (err) {
+    console.error("Recover key error:", err);
+    return res.status(500).json({ ok: false, active: false, message: "Server error during key recovery" });
+  }
+});
+
 // --- PRO: ACTIVATE KEY ---
 app.post("/api/pro/activate-key", async (req, res) => {
   try {
     const key = String(req.body?.key || "").trim().toUpperCase();
     const deviceId = String(req.body?.deviceId || "").trim();
+    const mobile = normalizeMobile(req.body?.mobile || "");
 
-    if (!key || !deviceId) {
-      return res.status(400).json({ ok: false, active: false, message: "Key and Device ID required" });
+    if (!key) {
+      return res.status(400).json({ ok: false, active: false, message: "Key is required" });
     }
 
     const db = await getDb();
-    const record = await db.collection("licenses_by_key").findOne({ key });
+    const byKeyCol = db.collection("licenses_by_key");
+    const byDeviceCol = db.collection("licenses_by_device");
+    const byMobileCol = db.collection("licenses_by_mobile");
+
+    const record = await byKeyCol.findOne({ key });
 
     if (!record) {
       return res.status(404).json({ ok: false, active: false, message: "Invalid Pro key" });
     }
 
-    if (record.deviceId !== deviceId) {
+    if (record.deviceId && deviceId && record.deviceId !== deviceId) {
       return res.status(403).json({
         ok: false,
         active: false,
-        message: "Yeh key kisi aur device ke liye hai",
+        message: "This key is registered to another device",
       });
+    }
+
+    const nowMs = Date.now();
+    const purchasedAtMillis = Number(record.purchasedAtMillis || nowMs);
+    const expiresAtMillis = Number(record.expiresAtMillis || (purchasedAtMillis + PRO_VALIDITY_MS));
+
+    if (expiresAtMillis <= nowMs) {
+      return res.json({
+        ok: false,
+        active: false,
+        expired: true,
+        key: record.key,
+        purchasedAtMillis,
+        expiresAtMillis,
+        message: "This Pro key has expired (30 days validity completed)",
+      });
+    }
+
+    const updatedRecord = {
+      ...record,
+      deviceId: deviceId || record.deviceId || "",
+      mobile: mobile || record.mobile || "",
+      purchasedAtMillis,
+      expiresAtMillis,
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+
+    await byKeyCol.updateOne({ key }, { $set: updatedRecord }, { upsert: true });
+    if (updatedRecord.deviceId) {
+      await byDeviceCol.updateOne({ deviceId: updatedRecord.deviceId }, { $set: updatedRecord }, { upsert: true });
+    }
+    if (updatedRecord.mobile) {
+      await byMobileCol.updateOne({ mobile: updatedRecord.mobile }, { $set: updatedRecord }, { upsert: true });
     }
 
     return res.json({
       ok: true,
       active: true,
-      key: record.key,
+      key: updatedRecord.key,
+      mobile: updatedRecord.mobile,
+      purchasedAtMillis,
+      expiresAtMillis,
       message: "Pro activated",
     });
   } catch (err) {
