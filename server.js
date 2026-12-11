@@ -99,23 +99,6 @@ function verifyRazorpaySignature(rawBodyBuffer, signatureHeader, secret) {
   return crypto.timingSafeEqual(sigBuf, expBuf);
 }
 
-function computeValidityWindow(existingRecord, nowMs = Date.now()) {
-  const existingExpires = Number(existingRecord?.expiresAtMillis || 0);
-  const existingPurchased = Number(existingRecord?.purchasedAtMillis || 0);
-
-  if (existingExpires > nowMs && existingPurchased > 0) {
-    return {
-      purchasedAtMillis: existingPurchased,
-      expiresAtMillis: existingExpires,
-    };
-  }
-
-  return {
-    purchasedAtMillis: nowMs,
-    expiresAtMillis: nowMs + PRO_VALIDITY_MS,
-  };
-}
-
 app.get("/health", async (_req, res) => {
   try {
     await getDb();
@@ -415,7 +398,11 @@ app.post("/webhook/razorpay", async (req, res) => {
       const seedId = deviceId || mobile;
       const licenseKey = existingRec?.key || generateProKey(seedId, paymentId);
       const nowMs = Date.now();
-      const { purchasedAtMillis, expiresAtMillis } = computeValidityWindow(existingRec, nowMs);
+
+      // Key is generated upon payment, but 30-day timer starts only when user clicks ACTIVATE KEY in app
+      const activated = Boolean(existingRec?.activated);
+      const purchasedAtMillis = Number(existingRec?.purchasedAtMillis || 0);
+      const expiresAtMillis = Number(existingRec?.expiresAtMillis || 0);
 
       const record = {
         ok: true,
@@ -424,6 +411,7 @@ app.post("/webhook/razorpay", async (req, res) => {
         mobile: mobile || existingRec?.mobile || "",
         paymentId,
         eventName,
+        activated,
         purchasedAtMillis,
         expiresAtMillis,
         updatedAt: new Date(nowMs).toISOString(),
@@ -474,10 +462,23 @@ app.post("/api/pro/check-device", async (req, res) => {
 
     if (record && record.key) {
       const nowMs = Date.now();
+      const activated = Boolean(record.activated || Number(record.purchasedAtMillis || 0) > 0);
       const expiresAtMillis = Number(record.expiresAtMillis || 0);
-      const purchasedAtMillis = Number(record.purchasedAtMillis || nowMs);
-      const isValidNow = expiresAtMillis <= 0 || expiresAtMillis > nowMs;
+      const purchasedAtMillis = Number(record.purchasedAtMillis || 0);
 
+      if (!activated) {
+        return res.json({
+          ok: true,
+          active: false,
+          key: record.key,
+          mobile: record.mobile || mobile,
+          purchasedAtMillis: 0,
+          expiresAtMillis: 0,
+          message: "Key generated. Enter key & tap ACTIVATE KEY to start 30-day timer.",
+        });
+      }
+
+      const isValidNow = expiresAtMillis <= 0 || expiresAtMillis > nowMs;
       if (isValidNow) {
         return res.json({
           ok: true,
@@ -547,13 +548,17 @@ app.post("/api/pro/recover-key", async (req, res) => {
     }
 
     const nowMs = Date.now();
-    const purchasedAtMillis = Number(record.purchasedAtMillis || nowMs);
-    const expiresAtMillis = Number(record.expiresAtMillis || (purchasedAtMillis + PRO_VALIDITY_MS));
+    const activated = Boolean(record.activated || Number(record.purchasedAtMillis || 0) > 0);
+    const purchasedAtMillis = activated ? Number(record.purchasedAtMillis || 0) : 0;
+    const expiresAtMillis = activated
+      ? Number(record.expiresAtMillis || (purchasedAtMillis + PRO_VALIDITY_MS))
+      : 0;
 
     const updatedRecord = {
       ...record,
       mobile,
       deviceId: deviceId || record.deviceId || "",
+      activated,
       purchasedAtMillis,
       expiresAtMillis,
       updatedAt: new Date(nowMs).toISOString(),
@@ -565,16 +570,18 @@ app.post("/api/pro/recover-key", async (req, res) => {
     await byMobileCol.updateOne({ mobile }, { $set: updatedRecord }, { upsert: true });
     await byKeyCol.updateOne({ key: updatedRecord.key }, { $set: updatedRecord }, { upsert: true });
 
-    const isValidNow = expiresAtMillis > nowMs;
+    const isValidNow = activated && expiresAtMillis > nowMs;
     return res.json({
       ok: true,
       active: isValidNow,
-      expired: !isValidNow,
+      expired: activated && expiresAtMillis <= nowMs,
       key: updatedRecord.key,
       mobile,
       purchasedAtMillis,
       expiresAtMillis,
-      message: isValidNow ? "Pro key recovered and activated" : "Pro key recovered (30-day validity expired)",
+      message: isValidNow
+        ? "Already key active! Pro key recovered."
+        : "Key recovered. Enter it & tap ACTIVATE KEY to start 30-day timer.",
     });
   } catch (err) {
     console.error("Recover key error:", err);
@@ -613,25 +620,42 @@ app.post("/api/pro/activate-key", async (req, res) => {
     }
 
     const nowMs = Date.now();
-    const purchasedAtMillis = Number(record.purchasedAtMillis || nowMs);
-    const expiresAtMillis = Number(record.expiresAtMillis || (purchasedAtMillis + PRO_VALIDITY_MS));
+    const alreadyActivated = Boolean(record.activated || Number(record.purchasedAtMillis || 0) > 0);
+    const existingExpiry = Number(record.expiresAtMillis || 0);
 
-    if (expiresAtMillis <= nowMs) {
+    if (alreadyActivated && existingExpiry > 0 && existingExpiry > nowMs) {
+      return res.json({
+        ok: true,
+        active: true,
+        alreadyActive: true,
+        key: record.key,
+        mobile: mobile || record.mobile || "",
+        purchasedAtMillis: Number(record.purchasedAtMillis || nowMs),
+        expiresAtMillis: existingExpiry,
+        message: "Already key active! Pro timer is already running.",
+      });
+    }
+
+    if (alreadyActivated && existingExpiry > 0 && existingExpiry <= nowMs) {
       return res.json({
         ok: false,
         active: false,
         expired: true,
         key: record.key,
-        purchasedAtMillis,
-        expiresAtMillis,
+        purchasedAtMillis: Number(record.purchasedAtMillis || 0),
+        expiresAtMillis: existingExpiry,
         message: "This Pro key has expired (30 days validity completed)",
       });
     }
+
+    const purchasedAtMillis = nowMs;
+    const expiresAtMillis = purchasedAtMillis + PRO_VALIDITY_MS;
 
     const updatedRecord = {
       ...record,
       deviceId: deviceId || record.deviceId || "",
       mobile: mobile || record.mobile || "",
+      activated: true,
       purchasedAtMillis,
       expiresAtMillis,
       updatedAt: new Date(nowMs).toISOString(),
@@ -652,11 +676,51 @@ app.post("/api/pro/activate-key", async (req, res) => {
       mobile: updatedRecord.mobile,
       purchasedAtMillis,
       expiresAtMillis,
-      message: "Pro activated",
+      message: "Key activated! 30-day Pro timer started.",
     });
   } catch (err) {
     console.error("Activate key error:", err);
     return res.status(500).json({ ok: false, active: false, message: "Server error" });
+  }
+});
+
+// --- PRO: SYNC SUBSCRIPTION TIMESTAMPS ---
+app.post("/api/pro/sync-subscription", async (req, res) => {
+  try {
+    const key = String(req.body?.key || req.body?.licenseKey || "").trim().toUpperCase();
+    const deviceId = String(req.body?.deviceId || "").trim();
+    const mobile = normalizeMobile(req.body?.mobile || req.body?.contact || "");
+    const purchasedAtMillis = Number(req.body?.purchasedAtMillis || 0);
+    const expiresAtMillis = Number(req.body?.expiresAtMillis || 0);
+
+    if (!key && !deviceId && !mobile) {
+      return res.status(400).json({ ok: false, message: "Key, deviceId, or mobile required" });
+    }
+
+    const db = await getDb();
+    const updateFields = {
+      activated: purchasedAtMillis > 0,
+      purchasedAtMillis,
+      expiresAtMillis,
+      updatedAt: new Date().toISOString(),
+    };
+    if (deviceId) updateFields.deviceId = deviceId;
+    if (mobile) updateFields.mobile = mobile;
+
+    if (key) {
+      await db.collection("licenses_by_key").updateOne({ key }, { $set: updateFields }, { upsert: true });
+    }
+    if (deviceId) {
+      await db.collection("licenses_by_device").updateOne({ deviceId }, { $set: updateFields }, { upsert: true });
+    }
+    if (mobile) {
+      await db.collection("licenses_by_mobile").updateOne({ mobile }, { $set: updateFields }, { upsert: true });
+    }
+
+    return res.json({ ok: true, message: "Subscription synced" });
+  } catch (err) {
+    console.error("Sync subscription error:", err);
+    return res.status(500).json({ ok: false, message: "Server error while syncing subscription" });
   }
 });
 
